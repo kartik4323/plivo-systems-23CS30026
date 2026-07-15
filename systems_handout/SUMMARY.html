@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Flaky Network — Architecture &amp; Design</title>
+<style>
+  :root{
+    --bg:#0f1216; --panel:#171b21; --panel2:#1e242c; --ink:#e6edf3; --mut:#9aa7b4;
+    --acc:#4aa3ff; --good:#3fb950; --warn:#d29922; --bad:#f85149; --line:#2a323c;
+    --mono:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
+  }
+  @media (prefers-color-scheme:light){
+    :root{ --bg:#f6f8fa; --panel:#fff; --panel2:#f0f3f6; --ink:#1f2328; --mut:#57606a;
+      --acc:#0969da; --good:#1a7f37; --warn:#9a6700; --bad:#cf222e; --line:#d8dee4; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;}
+  .wrap{max-width:960px;margin:0 auto;padding:40px 24px 80px}
+  h1{font-size:32px;margin:0 0 6px;letter-spacing:-.02em}
+  .sub{color:var(--mut);font-size:17px;margin:0 0 28px}
+  h2{font-size:22px;margin:40px 0 12px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+  h3{font-size:17px;margin:22px 0 8px}
+  p{margin:10px 0}
+  code{font-family:var(--mono);font-size:.9em;background:var(--panel2);padding:1px 5px;border-radius:4px}
+  pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 16px;
+    overflow-x:auto;font-family:var(--mono);font-size:13px;line-height:1.5}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:16px 0}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media (max-width:680px){.grid{grid-template-columns:1fr}}
+  .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;text-align:center}
+  .kpi b{display:block;font-size:26px;color:var(--acc)}
+  .kpi span{color:var(--mut);font-size:13px}
+  table{width:100%;border-collapse:collapse;margin:12px 0;font-size:14px}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+  th{color:var(--mut);font-weight:600}
+  .good{color:var(--good)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+  .tag{display:inline-block;font-size:12px;color:var(--mut);border:1px solid var(--line);
+    border-radius:999px;padding:2px 10px;margin:2px 4px 2px 0}
+  .flow{font-family:var(--mono);font-size:12.5px;white-space:pre;overflow-x:auto;color:var(--ink)}
+  .note{color:var(--mut);font-size:14px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>The Flaky Network</h1>
+<p class="sub">A real-time media transport that survives a hostile UDP network with proactive
+forward error correction — no retransmission, no playout clock.</p>
+
+<div class="grid" style="grid-template-columns:repeat(4,1fr)">
+  <div class="kpi"><b>RS(5,4)</b><span>systematic Reed–Solomon, GF(2⁸)</span></div>
+  <div class="kpi"><b>150 ms</b><span>recommended playout delay</span></div>
+  <div class="kpi"><b>1.86×</b><span>bandwidth (cap 2.0×)</span></div>
+  <div class="kpi"><b>0 feedback</b><span>one-way, no ARQ</span></div>
+</div>
+
+<h2>1. The problem, precisely</h2>
+<p>A harness <b>source</b> hands the sender one 160-byte frame every 20 ms. The frames cross a
+<b>hostile relay</b> that drops, delays (jitter), reorders, spikes, and duplicates packets, and a
+harness <b>player</b> judges frame <code>i</code> against a hard deadline
+<code>t0 + DELAY_MS + i·20ms</code>: the correct bytes must have arrived on port 47020 before that
+instant, or it is a miss. Three numbers decide the grade:</p>
+<ul>
+  <li><b>Miss rate ≤ 1%</b> — hard validity gate.</li>
+  <li><b>Overhead ≤ 2.0×</b> — every byte the relay receives on <i>both</i> lanes, over the raw
+      <code>frames·160</code> stream.</li>
+  <li><b>Playout delay</b> — among valid runs, <b>lowest wins</b>.</li>
+</ul>
+<p>Grading uses the same harness on <b>unseen</b> loss/jitter profiles, so the design must be a
+general mechanism, not a fit to the practice profiles.</p>
+
+<h2>2. Data-flow architecture</h2>
+<div class="panel"><div class="flow">
+ harness source ──47010──▶  SENDER  ──47001──▶  relay  ──47002──▶  RECEIVER  ──47020──▶ harness player
+   frame i @ 20ms         (our wire fmt)   (drop/jitter/dup/     (reorder/dedup +      164B: seq+payload
+                                            reorder/spike)        RS recovery)          (first arrival wins)
+
+ feedback lane 47003/47004 : UNUSED  (proactive FEC beats a round trip through the hostile net)
+</div></div>
+<p>Both edge programs are single-threaded C using only the standard socket API. The
+<b>source→sender</b> link (47010) is direct and in-order; only the <b>sender→receiver</b> path
+(47001→47002) is impaired.</p>
+
+<h2>3. The core decision: FEC, not retransmission</h2>
+<p>Two families of remedies exist for a lost packet: <b>retransmit it</b> (ARQ) or <b>send
+redundancy ahead of time</b> (FEC). ARQ was rejected on first principles:</p>
+<ul>
+  <li>A resend crosses the hostile network <b>twice</b> — the NACK up and the retransmit down —
+      each subject to its own drop, jitter, and spike. Tail latency is unbounded, which forces a
+      large <code>DELAY_MS</code> and loses the metric that is actually scored.</li>
+  <li>The 2× budget is a strong hint toward pre-sent redundancy. But it does <b>not</b> buy full
+      duplication: one send-once copy plus a header is already ≈1.03×, so two full copies exceed
+      2.0×. Redundancy must be <b>fractional</b> → an erasure code.</li>
+</ul>
+<p>So the sender sends every frame exactly once and adds a small, tunable amount of parity that
+lets the receiver <b>rebuild</b> lost frames locally, with no packet ever making a return trip.</p>
+
+<h2>4. Reed–Solomon over GF(2⁸), systematic and MDS</h2>
+<p>Frames are grouped into blocks of <b>K = 5</b> data frames; the sender computes <b>M = 4</b>
+parity frames per block. The code is <b>systematic</b> — the K data frames are transmitted
+verbatim, so on the common (no-loss) path the receiver forwards them with zero decoding delay —
+and <b>MDS</b>: <i>any</i> K of the K+M = 9 packets reconstruct the whole block. Up to 4 lost
+frames per block are recovered.</p>
+
+<h3>Why a Cauchy matrix (the one correctness-critical choice)</h3>
+<p>The generator is <code>[I_K | C]</code> where <code>C</code> is a <b>Cauchy</b> matrix over
+GF(2⁸): <code>C[i][j] = 1 / (x_i ⊕ y_j)</code> with the <code>x</code> and <code>y</code> index
+sets disjoint. Every square submatrix of a Cauchy matrix is non-singular, so the systematic
+generator is provably MDS <i>and</i> its decode matrix is always invertible for any erasure
+pattern. A row-reduced Vandermonde — the naïve choice — is <b>not</b> guaranteed MDS after
+systematisation and would silently corrupt certain erasure patterns. That subtlety matters
+enormously here (see §6).</p>
+
+<h3>Arithmetic</h3>
+<p>GF(2⁸) with primitive polynomial <code>0x11D</code> and generator <code>0x02</code>, via
+log/exp tables (a double-length exp table avoids a modulo in the multiply). Encode and decode run
+<b>per byte-column</b>: all 160 columns of a block share the same erasure pattern, so the K×K
+decode matrix is inverted <b>once</b> (Gauss–Jordan over GF(2⁸)) and applied to every column.</p>
+
+<h2>5. Sender and receiver internals</h2>
+<div class="grid">
+  <div class="panel">
+    <h3 style="margin-top:0">Sender</h3>
+    <p>Blocking <code>recvfrom</code> on 47010. For each frame it:</p>
+    <ol style="margin:6px 0 0 18px;padding:0">
+      <li>immediately emits a <b>DATA</b> packet <code>[0][seq:4 BE][160]</code> to the relay —
+          no added delay;</li>
+      <li>copies the payload into an owned K-slot block buffer;</li>
+      <li>on the block's last frame, computes the M Cauchy parities and emits
+          <code>[1][block:4 BE][idx:1][160]</code> for each.</li>
+    </ol>
+    <p class="note">Frames arrive in order, so <code>block = seq/K</code>,
+       <code>pos = seq%K</code> — no explicit block field on DATA.</p>
+  </div>
+  <div class="panel">
+    <h3 style="margin-top:0">Receiver</h3>
+    <p><b>Forward-on-availability</b>, provably delay-optimal because the player keeps only the
+       <i>first</i> arrival per seq:</p>
+    <ol style="margin:6px 0 0 18px;padding:0">
+      <li>a DATA frame is relayed to the player the instant it arrives (deduped by a
+          forwarded-seq bitmap);</li>
+      <li>payloads and parity are cached in a small ring of active blocks;</li>
+      <li>once a block has ≥ K packets, RS erasure-decode reconstructs any missing frames and
+          forwards them — reordering and duplicates fall out for free.</li>
+    </ol>
+    <p class="note">No playout clock and no feedback, so the single blocking recv can only ever
+       wait when there is genuinely nothing to do.</p>
+  </div>
+</div>
+
+<h2>6. Systems-level details that decide correctness</h2>
+<table>
+  <tr><th>Concern</th><th>What was done</th></tr>
+  <tr><td>First-arrival-wins</td><td>A wrong reconstruction delivered first permanently suppresses
+    the genuine copy → a <i>hard</i> miss. So a reconstruction is forwarded only for a seq not yet
+    sent, and only after a <b>re-encode self-check</b> confirms the solution reproduces the received
+    parity. A singular matrix or mismatch aborts the decode rather than emitting garbage.</td></tr>
+  <tr><td>Network byte order</td><td>Harness legs are fixed big-endian; the receiver emits exactly
+    <code>htonl(seq)</code> + 160 raw bytes (164 B, no wire header). Every internal header field is
+    big-endian too, converted only at the boundaries.</td></tr>
+  <tr><td>Buffer ownership</td><td>The recv buffer is reused every call, so every stored payload is
+    <code>memcpy</code>-ed into owned per-block storage — never aliased.</td></tr>
+  <tr><td>Never block at the wrong moment</td><td>One socket, no timers: the recv blocks only when
+    idle. <code>SO_RCVBUF</code> is enlarged so a burst queues in the kernel while a decode runs,
+    and per-event work is bounded O(K·160) so the socket never backs up into self-inflicted loss.</td></tr>
+  <tr><td>uint8_t everywhere</td><td>Signed <code>char</code> would sign-extend into the GF tables;
+    all field bytes are <code>uint8_t</code>, and multiply special-cases zero.</td></tr>
+</table>
+
+<h2>7. Sizing delay against jitter and bursts</h2>
+<p>Two costs set the delay floor. A directly-received frame is one network delay late, so
+<code>DELAY_MS ≥ delay_max</code> regardless of coding. A <i>recovered</i> frame at block position
+0 must additionally wait for its block's parity, which is emitted after the block's last frame:
+<code>DELAY_MS ≥ (K−1)·20 + delay_max + decode + margin</code>.</p>
+<p>Bursts are the sharp edge (assignment hint #4). A contiguous RS(K, M) block survives a burst of
+up to <b>M</b> consecutive losses; beyond that the block is unrecoverable <i>at any delay</i> — the
+tell-tale signature is a miss rate that stops falling as delay grows. RS(4,3) showed exactly this
+on bursty seeds, so the code was strengthened to <b>RS(5,4)</b> (survives 4-loss bursts). The
+theoretical worst case — a lost position-0 frame whose parity takes maximum jitter — is
+(K−1)·20 + delay_max ≈ 80 + 80 = 160 ms; <b>150 ms</b> sits just under it and is valid with room to
+spare in practice (A 0.00%, B ≤0.13%, moderate bursts ≤0.67%) because that worst case is rare, not
+typical. This is the deliberate robustness-vs-latency operating point the problem is built around.</p>
+
+<h2>8. What would break it</h2>
+<p>A sustained burst longer than M = 4 frames <i>inside a single block</i> is unrecoverable at any
+delay. Two remedies were tried and measured: growing the block (RS(6,5)) made it <i>worse</i> — a
+larger contiguous block loses more frames when a burst overruns M — and <b>time-interleaving</b>
+(depth L, in <code>fec.h</code>) does defeat long bursts by spreading a codeword's members L frames
+apart, but its recovery span grows to (K−1)·L·20 ms, pushing the valid delay to ≈200 ms. For the
+profiles in play that latency costs more than the rare burst it buys back, so interleaving ships as
+a compile-time knob left <b>off</b> by default. A jitter tail beyond ≈70 ms on the recovery path
+would also start to miss. Every trade-off here is deliberate and logged in <code>RUNLOG.md</code>
+and <code>NOTES.md</code>.</p>
+
+<p class="note" style="margin-top:32px">Files: <code>sender.c</code>, <code>receiver.c</code>,
+<code>fec.h</code> (shared GF/RS library), <code>Makefile</code>. Build with <code>make</code> →
+<code>./sender</code>, <code>./receiver</code>. Tunable via <code>-DFEC_K</code> /
+<code>-DFEC_M</code>.</p>
+
+</div>
+</body>
+</html>

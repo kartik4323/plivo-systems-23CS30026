@@ -1,0 +1,1 @@
+{"name": "C_burst", "loss": 0.03, "delay_min_ms": 20, "delay_max_ms": 70, "dup": 0.01, "burst_loss": {"p_enter": 0.04, "p_exit": 0.4, "p_loss_in_burst": 0.6}, "spike": {"prob": 0.02, "extra_ms": 60}}
